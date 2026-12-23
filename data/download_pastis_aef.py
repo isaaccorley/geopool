@@ -6,7 +6,9 @@ indexed by https://data.source.coop/tge-labs/aef/v1/annual/aef_index.parquet
 For each PASTIS tile (128x128 @ 10m in native UTM):
   1. find AEF COG(s) whose WGS84 bbox intersects the tile
   2. reproject + resample to 128x128 in the PASTIS tile's UTM CRS
-  3. write a 64-band int8 GeoTIFF
+  3. write a 64-band int8 GeoTIFF with NoData set to -128
+
+Reruns retry masked patches and skip complete ones.
 
 NB: AEF COGs are stored south-up (transform y-scale is +10, not -10), so a
 naive `read(window=...)` fails. rasterio.warp.reproject handles this.
@@ -14,8 +16,8 @@ naive `read(window=...)` fails. rasterio.warp.reproject handles this.
 
 import argparse
 import os
-import threading
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -28,6 +30,7 @@ from tqdm import tqdm
 
 AEF_INDEX_URL = "https://data.source.coop/tge-labs/aef/v1/annual/aef_index.parquet"
 EMBED_DIM = 64
+NODATA = -128
 H = W = 128
 PIXEL_M = 10.0
 
@@ -51,7 +54,9 @@ def fetch_aef_index(cache_path: Path, year: int) -> pd.DataFrame:
     return df
 
 
-def find_intersecting_cogs(idx: pd.DataFrame, lon_min, lat_min, lon_max, lat_max) -> pd.DataFrame:
+def find_intersecting_cogs(
+    idx: pd.DataFrame, lon_min: float, lat_min: float, lon_max: float, lat_max: float
+) -> pd.DataFrame:
     return idx[
         (idx.wgs84_west < lon_max)
         & (idx.wgs84_east > lon_min)
@@ -60,10 +65,13 @@ def find_intersecting_cogs(idx: pd.DataFrame, lon_min, lat_min, lon_max, lat_max
     ]
 
 
-def write_patch(output_path: Path, patch: np.ndarray, dst_crs: str, dst_transform) -> None:
+def write_patch(
+    output_path: Path, patch: np.ndarray, dst_crs: str, dst_transform: rasterio.Affine
+) -> None:
     profile = {
         "driver": "GTiff",
         "dtype": "int8",
+        "nodata": NODATA,
         "width": W,
         "height": H,
         "count": EMBED_DIM,
@@ -78,21 +86,25 @@ def write_patch(output_path: Path, patch: np.ndarray, dst_crs: str, dst_transfor
         dst.write(patch)
 
 
-def process_tile(
-    row: pd.Series, idx: pd.DataFrame, output_dir: Path
-) -> tuple[int, str | None]:
+def process_tile(row: pd.Series, idx: pd.DataFrame, output_dir: Path) -> tuple[int, str | None]:
     id_patch = int(row.id_patch)
     output_path = output_dir / f"S2_{id_patch}.tif"
-    if output_path.exists():
-        return id_patch, None
     try:
+        if output_path.exists():
+            # AEF masks all bands together. Retry incomplete legacy exports.
+            with rasterio.open(output_path) as cached:
+                if not (cached.read(1) == NODATA).any():
+                    return id_patch, None
+
         hits = find_intersecting_cogs(idx, row.lon_min, row.lat_min, row.lon_max, row.lat_max)
         if len(hits) == 0:
             return id_patch, "no AEF COG covers this tile"
 
         dst_crs = f"EPSG:{int(row.utm_epsg)}"
         dst_transform = from_origin(row.utm_minx, row.utm_maxy, PIXEL_M, PIXEL_M)
-        dst = np.zeros((EMBED_DIM, H, W), dtype=np.int8)
+        # Initialize once. Each warp must preserve the other COGs' contributions,
+        # including when a WGS84 bounding-box hit has no actual overlap.
+        dst = np.full((EMBED_DIM, H, W), NODATA, dtype=np.int8)
 
         for _, h in hits.iterrows():
             vsipath = "/vsis3/" + h.path.replace("s3://", "")
@@ -102,6 +114,9 @@ def process_tile(
                     destination=dst,
                     src_transform=src.transform,
                     src_crs=src.crs,
+                    src_nodata=NODATA,
+                    dst_nodata=NODATA,
+                    init_dest_nodata=False,
                     dst_transform=dst_transform,
                     dst_crs=dst_crs,
                     resampling=Resampling.bilinear,
